@@ -190,8 +190,8 @@ async def generate_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status_msg.delete()
             return
 
-        # 2. Gemini 3.5 Flash Lite Audio Generation
-        model = "gemini-3.5-flash-lite"
+        # 2. Gemini TTS Model
+        model = "gemini-2.5-flash-preview-tts"
         if preset.get("is_singing"):
             prompt_input = (
                 f"Speak or sing with a {preset['voice']}-style voice. "
@@ -251,7 +251,7 @@ async def generate_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             await status_msg.delete()
         elif text_fallback:
-            await status_msg.edit_text("".join(text_fallback))
+            await status_msg.edit_text("⚠️ Audio မထွက်ဘဲ စာသားသာ ပြန်လာသည်:\n" + "".join(text_fallback))
         else:
             await status_msg.edit_text("❌ Audio ဖိုင် ထွက်မလာပါဗျာ၊ စာသား ပြန်စစ်ပေးပါ။")
 
