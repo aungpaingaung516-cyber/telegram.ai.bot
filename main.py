@@ -190,8 +190,8 @@ async def generate_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status_msg.delete()
             return
 
-        # 2. Gemini Flash TTS Models (Keep model name as-is, remove unsupported speech_config)
-        model = "gemini-3.1-flash-tts-preview"
+        # 2. Gemini Model from initial code
+        model = "gemini-2.5-flash"
         if preset.get("is_singing"):
             prompt_input = (
                 f"Speak or sing with a {preset['voice']}-style voice. "
