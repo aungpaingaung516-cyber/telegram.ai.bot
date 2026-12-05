@@ -190,8 +190,8 @@ async def generate_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status_msg.delete()
             return
 
-        # 2. Gemini Model from initial code
-        model = "gemini-2.5-flash"
+        # 2. Gemini 3.5 Flash Lite Audio Generation
+        model = "gemini-3.5-flash-lite"
         if preset.get("is_singing"):
             prompt_input = (
                 f"Speak or sing with a {preset['voice']}-style voice. "
@@ -216,17 +216,25 @@ async def generate_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         audio_data = bytearray()
         mime_type = ""
+        text_fallback = []
         for chunk in client.models.generate_content_stream(
             model=model,
             contents=contents,
             config=generate_content_config,
         ):
-            if chunk.parts is None:
+            parts = chunk.parts
+            if not parts and chunk.candidates and chunk.candidates[0].content:
+                parts = chunk.candidates[0].content.parts
+            if not parts:
                 continue
-            if chunk.parts[0].inline_data and chunk.parts[0].inline_data.data:
-                inline_data = chunk.parts[0].inline_data
-                audio_data.extend(inline_data.data)
-                mime_type = inline_data.mime_type
+
+            for part in parts:
+                if part.inline_data and part.inline_data.data:
+                    audio_data.extend(part.inline_data.data)
+                    if part.inline_data.mime_type:
+                        mime_type = part.inline_data.mime_type
+                elif getattr(part, "text", None):
+                    text_fallback.append(part.text)
 
         if audio_data:
             wav_bytes = convert_to_wav(bytes(audio_data), mime_type)
@@ -242,6 +250,8 @@ async def generate_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_to_message_id=update.message.message_id
             )
             await status_msg.delete()
+        elif text_fallback:
+            await status_msg.edit_text("".join(text_fallback))
         else:
             await status_msg.edit_text("❌ Audio ဖိုင် ထွက်မလာပါဗျာ၊ စာသား ပြန်စစ်ပေးပါ။")
 
