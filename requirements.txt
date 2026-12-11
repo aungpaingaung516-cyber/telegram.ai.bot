@@ -1,5 +1,6 @@
 python-telegram-bot
-google-genai
 flask
+google-genai
 huggingface_hub
-requests
+numpy
+onnxruntime
