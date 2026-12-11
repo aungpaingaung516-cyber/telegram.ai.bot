@@ -1,52 +1,145 @@
-import os
 import io
+import mimetypes
+import os
+import re
 import struct
-import asyncio
-from huggingface_hub import InferenceClient
 from threading import Thread
 from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters,
+)
 from google import genai
 from google.genai import types
+from huggingface_hub import InferenceClient
+
+try:
+    import numpy as np
+    import soundfile as sf
+    import onnxruntime as ort
+except ImportError:
+    np = None
+    sf = None
+    ort = None
+
+try:
+    import rabbit
+except ImportError:
+    rabbit = None
 
 # ---------------------------------------------------------
-# 1. Flask Web Server Setup (Render Health Check)
+# 1. Flask Web Server Setup
 # ---------------------------------------------------------
 app = Flask(__name__)
 
-@app.route('/')
+@app.route("/")
 def health_check():
-    return "Bot is live and running with Hugging Face & Gemini!", 200
+    return "Bot is live and running!", 200
 
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 # ---------------------------------------------------------
-# 2. Environment Variables & API Clients Setup
+# 2. Environment Variables, Paths & Clients
 # ---------------------------------------------------------
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 HF_TOKEN = os.environ.get("HF_TOKEN")
+GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
 
-client = genai.Client(api_key=GEMINI_API_KEY)
-hf_client = InferenceClient(token=HF_TOKEN)
+MODELS_DIR = os.environ.get("MODELS_DIR", "uploaded_models")
+os.makedirs(MODELS_DIR, exist_ok=True)
+
+DEFAULT_ASR_PATH = os.path.join(MODELS_DIR, "myanmar_asr.onnx")
+DEFAULT_TTS_PATH = os.path.join(MODELS_DIR, "nara_mini_v1.onnx")
+
+# Use v1beta client for TTS streaming calls
+client = (
+    genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
+    if GEMINI_API_KEY
+    else None
+)
+hf_client = InferenceClient(token=HF_TOKEN) if HF_TOKEN else None
+
+_ASR_SESSION = None
+_ASR_SESSION_PATH = None
+_TTS_SESSION = None
+_TTS_SESSION_PATH = None
 
 # ---------------------------------------------------------
-# 3. Presets Configuration
+# 3. Presets Configuration (Includes Fola + Existing Presets)
 # ---------------------------------------------------------
 VOICE_PRESETS = {
+    "fola": {"label": "🎙️ Fola", "voice": "Fola", "type": "tts", "is_singing": False},
     "zephyr": {"label": "✨ Zephyr (အမျိုးသမီး)", "voice": "Zephyr", "type": "tts", "is_singing": False},
     "puck": {"label": "😊 Puck (အမျိုးသား)", "voice": "Puck", "type": "tts", "is_singing": False},
     "charon": {"label": "📖 Charon (အေးဆေး)", "voice": "Charon", "type": "tts", "is_singing": False},
     "kore": {"label": "📰 Kore (သတင်းဖတ်)", "voice": "Kore", "type": "tts", "is_singing": False},
     "singing": {"label": "🎶 သီချင်းဆိုသံ (Singing Mode)", "voice": "Zephyr", "type": "tts", "is_singing": True},
-    "musicgen": {"label": "🎸 MusicGen AI (Hugging Face)", "type": "hf_music"}
+    "offline_nara": {"label": "🖥️ Offline Nara / Kokoro (Uploaded ONNX)", "voice": "NaraMini", "type": "local_tts"},
+    "musicgen": {"label": "🎸 HuggingFace MusicGen (Free Music)", "type": "hf_music"},
 }
 
 # ---------------------------------------------------------
-# 4. Helper Functions for PCM to WAV Conversion
+# 4. Helper Functions
 # ---------------------------------------------------------
+def get_active_asr_path(context: ContextTypes.DEFAULT_TYPE) -> str:
+    return context.bot_data.get("asr_model_path", DEFAULT_ASR_PATH)
+
+def get_active_tts_path(context: ContextTypes.DEFAULT_TYPE) -> str:
+    return context.bot_data.get("tts_model_path", DEFAULT_TTS_PATH)
+
+def get_asr_session(model_path: str):
+    global _ASR_SESSION, _ASR_SESSION_PATH
+    if ort is None:
+        raise RuntimeError("onnxruntime မရှိသေးပါ။")
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"ASR ONNX model မတွေ့ပါ: {model_path}")
+    if _ASR_SESSION is None or _ASR_SESSION_PATH != model_path:
+        _ASR_SESSION = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        _ASR_SESSION_PATH = model_path
+    return _ASR_SESSION
+
+def get_tts_session(model_path: str):
+    global _TTS_SESSION, _TTS_SESSION_PATH
+    if ort is None:
+        raise RuntimeError("onnxruntime မရှိသေးပါ။")
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"TTS ONNX model မတွေ့ပါ: {model_path}")
+    if _TTS_SESSION is None or _TTS_SESSION_PATH != model_path:
+        _TTS_SESSION = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        _TTS_SESSION_PATH = model_path
+    return _TTS_SESSION
+
+def normalize_myanmar_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text.strip()
+    if rabbit is not None:
+        try:
+            cleaned = rabbit.zg2uni(cleaned)
+        except Exception:
+            pass
+    return cleaned
+
+def split_text_for_audio(text: str) -> list[str]:
+    if "||" in text:
+        parts = [p.strip() for p in text.split("||") if p.strip()]
+        if parts:
+            return parts
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) > 1:
+        return lines
+    return [text.strip()]
+
 def parse_audio_mime_type(mime_type: str) -> dict[str, int]:
     bits_per_sample = 16
     rate = 24000
@@ -85,67 +178,275 @@ def convert_to_wav(audio_data: bytes, mime_type: str) -> bytes:
     )
     return header + audio_data
 
-# ---------------------------------------------------------
-# 5. Hugging Face MusicGen Music Generation (Async Non-Blocking)
-# ---------------------------------------------------------
-HF_MUSICGEN_MODEL = "facebook/musicgen-small"  # small = free-tier friendly, faster response
+def build_audio_bytes_and_ext(audio_data: bytes, mime_type: str) -> tuple[bytes, str]:
+    ext = mimetypes.guess_extension(mime_type) if mime_type else None
+    if ext is None or ext == ".raw":
+        return convert_to_wav(audio_data, mime_type), ".wav"
+    return audio_data, ext
 
-async def generate_hf_music(prompt_text: str) -> bytes:
-    loop = asyncio.get_running_loop()
+def transcribe_myanmar_offline(audio_bytes: bytes, model_path: str) -> str:
+    if np is None or sf is None:
+        raise RuntimeError("numpy နှင့် soundfile မရှိသေးပါ။")
+    session = get_asr_session(model_path)
 
-    audio_bytes = await loop.run_in_executor(
-        None,
-        lambda: hf_client.text_to_audio(
-            prompt_text,
-            model=HF_MUSICGEN_MODEL
-        )
+    audio_io = io.BytesIO(audio_bytes)
+    samples, _ = sf.read(audio_io, dtype="float32")
+    if samples.ndim > 1:
+        samples = np.mean(samples, axis=1)
+
+    input_name = session.get_inputs()[0].name
+    _ = session.run(None, {input_name: samples[np.newaxis, :]})
+    return f"ONNX ASR model ({os.path.basename(model_path)}) ဖြင့် run ပြီးပါပြီ။"
+
+def synthesize_tts_offline(text_chunk: str, model_path: str) -> tuple[bytes, str]:
+    _ = get_tts_session(model_path)
+    raise NotImplementedError(
+        f"TTS model ({os.path.basename(model_path)}) ကို load ပြီးပါပြီ။ သက်ဆိုင်ရာ phoneme/token tensor mapping ကို ဖြည့်စွက်ရန် လိုအပ်ပါသည်။"
     )
 
-    if not audio_bytes:
-        raise Exception("Hugging Face မှ Audio ဒေတာ မရရှိပါဗျာ။")
+def synthesize_gemini_tts_chunk(text_chunk: str, voice_name: str, is_singing: bool = False) -> tuple[bytes, str]:
+    if client is None:
+        raise RuntimeError("GEMINI_API_KEY မထည့်ရသေးပါ။")
 
-    return audio_bytes
+    if is_singing:
+        prompt_text = (
+            f"## Transcript:\n"
+            f"Sing the following lyrics like a song with rhythm, melody, and musical pitch. "
+            f"Do not just read it, express it naturally like a singer: {text_chunk}"
+        )
+    else:
+        prompt_text = f"## Transcript:\n{text_chunk}"
+
+    contents = [
+        types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=prompt_text)],
+        ),
+    ]
+    generate_content_config = types.GenerateContentConfig(
+        temperature=1,
+        response_modalities=["audio"],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                    voice_name=voice_name
+                )
+            )
+        ),
+    )
+
+    audio_data = bytearray()
+    mime_type = ""
+    for chunk in client.models.generate_content_stream(
+        model=GEMINI_TTS_MODEL,
+        contents=contents,
+        config=generate_content_config,
+    ):
+        if chunk.parts is None:
+            continue
+        if chunk.parts[0].inline_data and chunk.parts[0].inline_data.data:
+            inline_data = chunk.parts[0].inline_data
+            audio_data.extend(inline_data.data)
+            mime_type = inline_data.mime_type or mime_type
+        elif text := chunk.text:
+            print(text)
+
+    if not audio_data:
+        raise RuntimeError("Audio ဖိုင် ထွက်မလာပါ။")
+
+    return build_audio_bytes_and_ext(bytes(audio_data), mime_type)
+
+def query_hf_musicgen(prompt_text: str) -> bytes:
+    if hf_client is None:
+        raise RuntimeError("HF_TOKEN မထည့်ရသေးပါ။")
+    return hf_client.text_to_audio(
+        prompt=prompt_text,
+        model="facebook/musicgen-small"
+    )
 
 # ---------------------------------------------------------
-# 6. Telegram Bot Handlers
+# 5. Telegram Bot Handlers
 # ---------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.chat_data["disabled"] = False
 
     keyboard = [
-        [InlineKeyboardButton("✨ Zephyr", callback_data="style_zephyr"), InlineKeyboardButton("😊 Puck", callback_data="style_puck")],
-        [InlineKeyboardButton("📖 Charon", callback_data="style_charon"), InlineKeyboardButton("📰 Kore", callback_data="style_kore")],
-        [InlineKeyboardButton("🎶 သီချင်းဆိုသံ (Singing Mode)", callback_data="style_singing")],
-        [InlineKeyboardButton("🎸 MusicGen AI (Hugging Face)", callback_data="style_musicgen")]
+        [InlineKeyboardButton("🎙️ Fola", callback_data="style_fola"), InlineKeyboardButton("✨ Zephyr", callback_data="style_zephyr")],
+        [InlineKeyboardButton("😊 Puck", callback_data="style_puck"), InlineKeyboardButton("📖 Charon", callback_data="style_charon")],
+        [InlineKeyboardButton("📰 Kore", callback_data="style_kore"), InlineKeyboardButton("🎶 Singing", callback_data="style_singing")],
+        [InlineKeyboardButton("🖥️ Offline Nara", callback_data="style_offline_nara"), InlineKeyboardButton("🎸 MusicGen", callback_data="style_musicgen")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    current = context.user_data.get("style", "zephyr")
+    current = context.user_data.get("style", "fola")
     preset_label = VOICE_PRESETS[current]["label"]
 
     msg = (
-        f"မင်္ဂလာပါ အစ်ကိုအောင်! Gemini & Hugging Face AI Studio Bot မှ ကြိုဆိုပါတယ်။ ✨\n\n"
-        f"လက်ရှိ Mode: **{preset_label}**\n\n"
+        f"မင်္ဂလာပါ အစ်ကိုအောင်! Gemini & HuggingFace Studio Bot မှ ကြိုဆိုပါတယ်။ ✨\n\n"
+        f"လက်ရှိ Mode: **{preset_label}**\n"
+        f"TTS Model: `{GEMINI_TTS_MODEL}` (`v1beta`)\n\n"
         f"💡 **အသုံးပြုနည်း:**\n"
-        f"• စာရိုက်ပို့ပါက ရွေးချယ်ထားသော Mode အတိုင်း ထုတ်ပေးပါမည်။\n"
-        f"• Group ထဲတွင် သုံးပါက Bot စာကို Reply ပြန်ပြီး စာရေးပေးပါ။\n\n"
-        f"🎸 **MusicGen AI သီချင်းထုတ်ရန်:** '🎸 MusicGen AI' ကို နှိပ်ပြီး မိမိလိုချင်သော သီချင်းပုံစံ (ဥပမာ `An energetic acoustic guitar melody for summer`) ကို စာရိုက်ပို့ပါ။\n\n"
+        f"• စာရိုက်ပို့ပါက ရွေးချယ်ထားသော Mode အတိုင်း audio ထုတ်ပေးပါမည်။\n"
+        f"• စာပိုဒ်များစွာ (သို့မဟုတ် `||` ခွဲပြီး) ပို့ပါက အသံဖိုင်တွေ ခွဲထုတ်ပေးပါမည်။\n"
+        f"• `.onnx` model ဖိုင်ကို Telegram ထဲ ပို့ပြီး `asr` / `tts` သတ်မှတ်နိုင်ပါသည် (`/models` ဖြင့် စစ်နိုင်သည်)။\n\n"
         f"🛑 ရပ်လိုပါက `/stop`၊ ပြန်ဖွင့်လိုပါက `/start` ဟု ပို့ပါ။"
     )
     await update.message.reply_text(msg, reply_markup=reply_markup, parse_mode="Markdown")
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.chat_data["disabled"] = True
-    await update.message.reply_text("🛑 Bot အလုပ်လုပ်ခြင်းကို ခေတ္တ ရပ်ဆိုင်းလိုက်ပါပြီ။\nပြန်ဖွင့်လိုပါက `/start` ဟု ပို့ပေးပါ အစ်ကိုအောင်။", parse_mode="Markdown")
+    await update.message.reply_text(
+        "🛑 Bot အလုပ်လုပ်ခြင်းကို ခေတ္တ ရပ်ဆိုင်းလိုက်ပါပြီ။\nပြန်ဖွင့်လိုပါက `/start` ဟု ပို့ပေးပါ အစ်ကိုအောင်။",
+        parse_mode="Markdown",
+    )
+
+async def models_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    asr_path = get_active_asr_path(context)
+    tts_path = get_active_tts_path(context)
+
+    asr_exists = os.path.exists(asr_path)
+    tts_exists = os.path.exists(tts_path)
+
+    asr_info = f"✅ ရှိပါတယ် ({os.path.getsize(asr_path)/(1024*1024):.2f} MB)" if asr_exists else "❌ မရှိသေးပါ"
+    tts_info = f"✅ ရှိပါတယ် ({os.path.getsize(tts_path)/(1024*1024):.2f} MB)" if tts_exists else "❌ မရှိသေးပါ"
+
+    await update.message.reply_text(
+        f"📦 **Models Status:**\n"
+        f"• **Active Gemini TTS:** `{GEMINI_TTS_MODEL}` (`v1beta`)\n"
+        f"• **ASR Model:** {asr_info}\n  `{asr_path}`\n"
+        f"• **TTS Model:** {tts_info}\n  `{tts_path}`",
+        parse_mode="Markdown",
+    )
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.chat_data.get("disabled", False):
+        return
+
+    doc = update.message.document
+    if not doc or not doc.file_name:
+        return
+
+    if not doc.file_name.lower().endswith(".onnx"):
+        await update.message.reply_text("⚠️ လောလောဆယ် `.onnx` model ဖိုင်များကိုသာ လက်ခံသိမ်းဆည်းပေးပါတယ်။")
+        return
+
+    caption = (update.message.caption or "").strip().lower()
+    tg_file = await doc.get_file()
+
+    if caption in ("asr", "myanmar_asr"):
+        await tg_file.download_to_drive(custom_path=DEFAULT_ASR_PATH)
+        context.bot_data["asr_model_path"] = DEFAULT_ASR_PATH
+        size_mb = os.path.getsize(DEFAULT_ASR_PATH) / (1024 * 1024)
+        await update.message.reply_text(
+            f"✅ **{doc.file_name}** ကို **Myanmar ASR** model အဖြစ် သိမ်းပြီးပါပြီ ({size_mb:.2f} MB)။",
+            parse_mode="Markdown",
+        )
+        return
+
+    if caption in ("tts", "nara", "kokoro"):
+        await tg_file.download_to_drive(custom_path=DEFAULT_TTS_PATH)
+        context.bot_data["tts_model_path"] = DEFAULT_TTS_PATH
+        context.user_data["style"] = "offline_nara"
+        size_mb = os.path.getsize(DEFAULT_TTS_PATH) / (1024 * 1024)
+        await update.message.reply_text(
+            f"✅ **{doc.file_name}** ကို **Offline TTS** model အဖြစ် သိမ်းပြီး Mode ကိုလည်း ပြောင်းလိုက်ပါပြီ ({size_mb:.2f} MB)။",
+            parse_mode="Markdown",
+        )
+        return
+
+    pending_path = os.path.join(MODELS_DIR, f"pending_{doc.file_id}_{doc.file_name}")
+    await tg_file.download_to_drive(custom_path=pending_path)
+    context.user_data["pending_onnx_path"] = pending_path
+
+    keyboard = [
+        [
+            InlineKeyboardButton("🎧 ASR Model အဖြစ်သုံးမည်", callback_data="onnxrole_asr"),
+            InlineKeyboardButton("🖥️ TTS Model အဖြစ်သုံးမည်", callback_data="onnxrole_tts"),
+        ]
+    ]
+    await update.message.reply_text(
+        f"📥 **{doc.file_name}** ကို လက်ခံရရှိပါပြီ။ ဘယ်အတွက် အသုံးပြုမလဲ ရွေးပေးပါ အစ်ကိုအောင်:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="Markdown",
+    )
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
+
     if data.startswith("style_"):
         style_key = data.replace("style_", "")
         if style_key in VOICE_PRESETS:
             context.user_data["style"] = style_key
-            await query.edit_message_text(f"✅ Mode ကို **{VOICE_PRESETS[style_key]['label']}** သို့ ပြောင်းလိုက်ပါပြီ။", parse_mode="Markdown")
+            await query.edit_message_text(
+                f"✅ Mode ကို **{VOICE_PRESETS[style_key]['label']}** သို့ ပြောင်းလိုက်ပါပြီ။",
+                parse_mode="Markdown",
+            )
+        return
+
+    if data.startswith("onnxrole_"):
+        role = data.replace("onnxrole_", "")
+        pending_path = context.user_data.pop("pending_onnx_path", None)
+        if not pending_path or not os.path.exists(pending_path):
+            await query.edit_message_text("❌ ယာယီသိမ်းထားသော `.onnx` ဖိုင် မတွေ့တော့ပါ။ ထပ်ပို့ပေးပါ။")
+            return
+
+        target_path = DEFAULT_ASR_PATH if role == "asr" else DEFAULT_TTS_PATH
+        os.replace(pending_path, target_path)
+
+        if role == "asr":
+            context.bot_data["asr_model_path"] = target_path
+            desc = "Myanmar ASR (Voice -> Text)"
+        else:
+            context.bot_data["tts_model_path"] = target_path
+            context.user_data["style"] = "offline_nara"
+            desc = "Offline TTS (Text -> Voice)"
+
+        size_mb = os.path.getsize(target_path) / (1024 * 1024)
+        await query.edit_message_text(
+            f"✅ **{desc}** အတွက် သိမ်းဆည်းပြီးပါပြီ ({size_mb:.2f} MB)!\n`{target_path}`",
+            parse_mode="Markdown",
+        )
+
+async def handle_voice_or_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.chat_data.get("disabled", False):
+        return
+
+    chat_type = update.effective_chat.type
+    if chat_type in ["group", "supergroup"]:
+        is_reply_to_bot = (
+            update.message.reply_to_message
+            and update.message.reply_to_message.from_user
+            and update.message.reply_to_message.from_user.id == context.bot.id
+        )
+        if not is_reply_to_bot:
+            return
+
+    voice_obj = update.message.voice or update.message.audio
+    if not voice_obj:
+        return
+
+    status_msg = await update.message.reply_text(
+        "🎧 အသံကို စာပြောင်းနေပါတယ်... ခဏစောင့်ပါ...",
+        reply_to_message_id=update.message.message_id,
+    )
+
+    try:
+        tg_file = await voice_obj.get_file()
+        audio_bytes = await tg_file.download_as_bytearray()
+        asr_path = get_active_asr_path(context)
+        transcript = transcribe_myanmar_offline(bytes(audio_bytes), asr_path)
+        transcript = normalize_myanmar_text(transcript)
+
+        await status_msg.edit_text(
+            f"📝 **စာပြောင်းရလဒ်:**\n{transcript}",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        await status_msg.edit_text(
+            f"⚠️ ASR မလည်နိုင်သေးပါ: {str(e)}\n\n"
+            f"💡 `.onnx` ASR model ဖိုင်ကို Telegram ထဲ ပို့ပြီး `asr` ဟု ရွေးပေးနိုင်ပါသည်။"
+        )
 
 async def generate_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.chat_data.get("disabled", False):
@@ -154,129 +455,101 @@ async def generate_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_type = update.effective_chat.type
     if chat_type in ["group", "supergroup"]:
         is_reply_to_bot = (
-            update.message.reply_to_message and
-            update.message.reply_to_message.from_user.id == context.bot.id
+            update.message.reply_to_message
+            and update.message.reply_to_message.from_user
+            and update.message.reply_to_message.from_user.id == context.bot.id
         )
         if not is_reply_to_bot:
             return
 
-    user_text = update.message.text
-    if not user_text:
+    raw_text = update.message.text
+    if not raw_text:
         return
 
-    current_style_key = context.user_data.get("style", "zephyr")
+    user_text = normalize_myanmar_text(raw_text)
+    current_style_key = context.user_data.get("style", "fola")
     preset = VOICE_PRESETS[current_style_key]
 
     status_msg = await update.message.reply_text(
         f"🎙️ {preset['label']} ဖြင့် ပြုလုပ်နေပါတယ်... ခဏစောင့်ပါ...",
-        reply_to_message_id=update.message.message_id
+        reply_to_message_id=update.message.message_id,
     )
 
     try:
-        # 1. Hugging Face MusicGen Generation
         if preset.get("type") == "hf_music":
-            audio_bytes = await generate_hf_music(user_text)
+            audio_bytes = query_hf_musicgen(user_text)
             audio_file = io.BytesIO(audio_bytes)
-            audio_file.name = "musicgen_output.wav"
+            audio_file.name = "generated_music.flac"
 
             await update.message.reply_audio(
                 audio=audio_file,
-                filename="musicgen_output.wav",
+                filename="generated_music.flac",
                 caption=f"🎵 Prompt: {user_text}\n🎸 Mode: {preset['label']}",
-                title="MusicGen AI Song",
-                performer="Meta MusicGen (Hugging Face)",
-                reply_to_message_id=update.message.message_id
+                title="AI Generated Music",
+                performer="Hugging Face MusicGen",
+                reply_to_message_id=update.message.message_id,
             )
             await status_msg.delete()
             return
 
-        # 2. Gemini TTS Model
-        model = "gemini-2.5-flash-preview-tts"
-        if preset.get("is_singing"):
-            prompt_input = (
-                f"Speak or sing with a {preset['voice']}-style voice. "
-                f"Sing the following lyrics like a song with rhythm, melody, and musical pitch. "
-                f"Do not just read it, express it naturally like a singer: {user_text}"
-            )
-        else:
-            prompt_input = (
-                f"Read the following text aloud naturally using a {preset['voice']} voice style: {user_text}"
-            )
+        chunks = split_text_for_audio(user_text)
+        total_chunks = len(chunks)
+        tts_path = get_active_tts_path(context)
 
-        contents = [
-            types.Content(
-                role="user",
-                parts=[types.Part.from_text(text=prompt_input)],
-            ),
-        ]
-        generate_content_config = types.GenerateContentConfig(
-            temperature=1,
-            response_modalities=["AUDIO"],
-        )
+        for idx, chunk_text in enumerate(chunks, start=1):
+            if preset.get("type") == "local_tts":
+                audio_bytes, ext = synthesize_tts_offline(chunk_text, tts_path)
+                performer_name = "Offline Nara / Kokoro"
+            else:
+                audio_bytes, ext = synthesize_gemini_tts_chunk(
+                    text_chunk=chunk_text,
+                    voice_name=preset["voice"],
+                    is_singing=bool(preset.get("is_singing", False)),
+                )
+                performer_name = "Gemini Audio Studio"
 
-        audio_data = bytearray()
-        mime_type = ""
-        text_fallback = []
-        for chunk in client.models.generate_content_stream(
-            model=model,
-            contents=contents,
-            config=generate_content_config,
-        ):
-            parts = chunk.parts
-            if not parts and chunk.candidates and chunk.candidates[0].content:
-                parts = chunk.candidates[0].content.parts
-            if not parts:
-                continue
+            audio_file = io.BytesIO(audio_bytes)
+            filename = f"voice_part_{idx}{ext}" if total_chunks > 1 else f"voice_output{ext}"
+            audio_file.name = filename
 
-            for part in parts:
-                if part.inline_data and part.inline_data.data:
-                    audio_data.extend(part.inline_data.data)
-                    if part.inline_data.mime_type:
-                        mime_type = part.inline_data.mime_type
-                elif getattr(part, "text", None):
-                    text_fallback.append(part.text)
-
-        if audio_data:
-            wav_bytes = convert_to_wav(bytes(audio_data), mime_type)
-            audio_file = io.BytesIO(wav_bytes)
-            audio_file.name = "voice_output.wav"
-
+            part_label = f" ({idx}/{total_chunks})" if total_chunks > 1 else ""
             await update.message.reply_audio(
                 audio=audio_file,
-                filename="voice_output.wav",
-                caption=f"🎙️ Voice Mode: {preset['label']}",
-                title=f"{preset['label']}",
-                performer="Gemini Audio Studio",
-                reply_to_message_id=update.message.message_id
+                filename=filename,
+                caption=f"🎙️ Voice Mode: {preset['label']}{part_label}\n📝 {chunk_text[:120]}",
+                title=f"{preset['label']}{part_label}",
+                performer=performer_name,
+                reply_to_message_id=update.message.message_id,
             )
-            await status_msg.delete()
-        elif text_fallback:
-            await status_msg.edit_text("⚠️ Audio မထွက်ဘဲ စာသားသာ ပြန်လာသည်:\n" + "".join(text_fallback))
-        else:
-            await status_msg.edit_text("❌ Audio ဖိုင် ထွက်မလာပါဗျာ၊ စာသား ပြန်စစ်ပေးပါ။")
+
+        await status_msg.delete()
 
     except Exception as e:
-        error_detail = str(e) if str(e).strip() else repr(e)
-        await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါသည်: {error_detail}")
+        await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါသည်: {str(e)}")
 
 # ---------------------------------------------------------
-# 7. Main Execution
+# 6. Main Execution
 # ---------------------------------------------------------
 def main():
-    flask_thread = Thread(target=run_flask)
-    flask_thread.daemon = True
+    flask_thread = Thread(target=run_flask, daemon=True)
     flask_thread.start()
 
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not bot_token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable မရှိပါ။")
+
     application = Application.builder().token(bot_token).build()
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("stop", stop))
+    application.add_handler(CommandHandler("models", models_status))
     application.add_handler(CallbackQueryHandler(button_callback))
+    application.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_or_audio))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, generate_voice))
 
-    print("Telegram Bot application starting with Hugging Face...")
+    print("Telegram Bot application starting...")
     application.run_polling()
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
